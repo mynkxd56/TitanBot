@@ -1,4 +1,11 @@
-import { Events, MessageFlags } from 'discord.js';
+import {
+  Events,
+  MessageFlags,
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+} from 'discord.js';
 import { logger } from '../utils/logger.js';
 import { getGuildConfig } from '../services/config/guildConfig.js';
 import {
@@ -19,6 +26,191 @@ import { resolveSlashAccessKey } from '../utils/messageAdapter.js';
 import { isCollectorManagedComponent } from '../utils/collectorComponents.js';
 import { ResponseCoordinator } from '../utils/responseCoordinator.js';
 import { enforceDefaultCommandPermissions } from '../utils/permissionGuard.js';
+
+const LOA_STAFF_ROLES = ['[+] Manager', '[+] Co Owner', '[+] Co Founder'];
+const LOA_LEAVE_ROLE_NAME = '[+] On Leave';
+const LOA_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS victim_inactive_requests (
+    request_id TEXT PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    message_id TEXT,
+    user_id TEXT NOT NULL,
+    duration_text TEXT NOT NULL,
+    duration_ms BIGINT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    decided_by TEXT,
+    decided_at BIGINT,
+    expires_at BIGINT,
+    timeout_applied BOOLEAN NOT NULL DEFAULT FALSE
+  )
+`;
+
+const APPLY_RECRUITER_ROLE_NAME = '[+] Recruiter';
+const APPLY_TEAM_ROLE_NAME = '[+] VICTIM';
+const APPLY_NICK_PREFIX = 'VM | ';
+const APPLY_SUBMISSIONS_CHANNEL_NAME = 'ᴛᴇᴀᴍ-ᴀᴘᴘʟʏ-ᴀᴘᴘʟɪᴄᴀᴛɪᴏɴꜱ';
+const APPLY_RESULTS_CHANNEL_NAME = '🍁・ʀᴇᴄʀᴜɪᴛ-ʀᴇꜱᴜʟᴛꜱ';
+
+const APPLY_QUESTIONS = [
+  "What's your username?",
+  "What's your gender?",
+  "Do you have a working microphone?",
+  "What's your timezone and age?",
+  "How much time can you dedicate to our team?",
+  "Were you affiliated with any team/clan before? (If yes, name)",
+  "Which gamemode do you main?",
+];
+
+const APPLY_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS victim_team_applications (
+    app_id TEXT PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    answers_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    decided_by TEXT,
+    decided_at BIGINT
+  )
+`;
+
+function startLoaExpiryWatcher(client) {
+  if (!client || client.__loaExpiryWatcherStarted) return;
+  client.__loaExpiryWatcherStarted = true;
+
+  setInterval(async () => {
+    try {
+      const pool = client?.db?.db?.pool || client?.db?.pool;
+      if (!pool) return;
+
+      await pool.query(LOA_TABLE_SQL);
+
+      const now = Date.now();
+      const due = await pool.query(
+        `SELECT * FROM victim_inactive_requests
+         WHERE status = 'accepted'
+           AND expires_at IS NOT NULL
+           AND expires_at <= $1`,
+        [now]
+      );
+
+      for (const row of due.rows || []) {
+        await pool.query(
+          `UPDATE victim_inactive_requests SET status = 'completed' WHERE request_id = $1`,
+          [row.request_id]
+        );
+
+        const guild = client.guilds.cache.get(row.guild_id) || await client.guilds.fetch(row.guild_id).catch(() => null);
+        if (guild) {
+          const member = await guild.members.fetch(row.user_id).catch(() => null);
+          const leaveRole = guild.roles.cache.find((r) => r.name === LOA_LEAVE_ROLE_NAME);
+          if (member && leaveRole && member.roles.cache.has(leaveRole.id)) {
+            await member.roles.remove(leaveRole, 'LOA duration completed').catch(() => {});
+          }
+        }
+
+        const user = await client.users.fetch(row.user_id).catch(() => null);
+        if (user) {
+          const completeEmbed = new EmbedBuilder()
+            .setColor(0x2ecc71)
+            .setTitle('VICTIM — INACTIVE REQUEST COMPLETED')
+            .setDescription(
+              `Hello **${user.username}**, your Leave of Absence (**${row.duration_text}**) has ended and your request is now **Completed**.\n\n` +
+              `Your **${LOA_LEAVE_ROLE_NAME}** role has been removed. Welcome back!`
+            )
+            .addFields(
+              { name: 'Duration', value: String(row.duration_text || 'N/A'), inline: false },
+              { name: 'Reason', value: String(row.reason || 'N/A'), inline: false }
+            );
+          await user.send({ embeds: [completeEmbed] }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      logger.error('LOA expiry watcher error:', err);
+    }
+  }, 60 * 1000);
+}
+
+async function runDmInterview(client, guildId, applicantUser, promptMessage) {
+  if (!client.__activeApplications) {
+    client.__activeApplications = new Map();
+  }
+
+  if (client.__activeApplications.has(applicantUser.id)) {
+    return promptMessage.edit({
+      content: 'You already have an active application in progress.',
+      embeds: [],
+      components: [],
+    }).catch(() => {});
+  }
+
+  client.__activeApplications.set(applicantUser.id, true);
+
+  try {
+    const dmChannel = await applicantUser.createDM();
+    const answers = [];
+
+    for (let i = 0; i < APPLY_QUESTIONS.length; i++) {
+      const qEmbed = new EmbedBuilder()
+        .setColor(0x2ecc71)
+        .setTitle(`Question ${i + 1} of ${APPLY_QUESTIONS.length}`)
+        .setDescription(APPLY_QUESTIONS[i]);
+
+      await dmChannel.send({ embeds: [qEmbed] });
+
+      const collected = await dmChannel.awaitMessages({
+        filter: (m) => m.author.id === applicantUser.id && !m.author.bot,
+        max: 1,
+        time: 5 * 60 * 1000,
+      });
+
+      if (!collected || collected.size === 0) {
+        await dmChannel.send('Application timed out due to inactivity.');
+        return;
+      }
+
+      answers.push(collected.first().content.trim());
+    }
+
+    const summaryLines = APPLY_QUESTIONS.map(
+      (q, idx) => `**Q${idx + 1}. ${q}**\n${answers[idx] || 'N/A'}`
+    ).join('\n\n');
+
+    const confirmEmbed = new EmbedBuilder()
+      .setColor(0x2ecc71)
+      .setTitle('VICTIM — APPLICATION CONFIRMATION')
+      .setDescription(`Please review your answers before submitting:\n\n${summaryLines}`);
+
+    const confirmRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`victim_apply_submit:${guildId}`)
+        .setLabel('Submit')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`victim_apply_cancel:${guildId}`)
+        .setLabel('Cancel')
+        .setStyle(ButtonStyle.Danger)
+    );
+
+    if (!client.__pendingSubmissions) {
+      client.__pendingSubmissions = new Map();
+    }
+    client.__pendingSubmissions.set(`${applicantUser.id}:${guildId}`, {
+      guildId,
+      userId: applicantUser.id,
+      answers,
+    });
+
+    await dmChannel.send({ embeds: [confirmEmbed], components: [confirmRow] });
+  } catch (err) {
+    logger.error('DM application interview error:', err);
+  } finally {
+    client.__activeApplications.delete(applicantUser.id);
+  }
+}
 
 const COMMAND_ERROR_SUBTYPES = {
   warn: 'warn_failed',
@@ -49,6 +241,8 @@ function withTraceContext(context = {}, traceContext = {}) {
 export default {
   name: Events.InteractionCreate,
   async execute(interaction, client) {
+    startLoaExpiryWatcher(client);
+
     const interactionTraceContext = createInteractionTraceContext(interaction);
     interaction.traceContext = interactionTraceContext;
     interaction.traceId = interactionTraceContext.traceId;
@@ -307,6 +501,427 @@ export default {
             }
           }
         } else if (interaction.isButton()) {
+          if (interaction.customId === 'victim_apply_start') {
+            const introEmbed = new EmbedBuilder()
+              .setColor(0x2ecc71)
+              .setTitle('VICTIM — APPLICATION INTERVIEW')
+              .setDescription(
+                `Hello **${interaction.user.username}**, welcome to the **VICTIM** recruitment process!\n\n` +
+                `You will be asked **${APPLY_QUESTIONS.length} questions** one by one. Reply with your answer after each question.\n\n` +
+                `Are you ready to begin?`
+              );
+
+            const row = new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId(`victim_apply_ready:${interaction.guildId}`)
+                .setLabel("Yes, I'm Ready")
+                .setStyle(ButtonStyle.Success),
+              new ButtonBuilder()
+                .setCustomId(`victim_apply_abort:${interaction.guildId}`)
+                .setLabel('Cancel')
+                .setStyle(ButtonStyle.Danger)
+            );
+
+            try {
+              await interaction.user.send({ embeds: [introEmbed], components: [row] });
+              await interaction.reply({
+                content: 'Application started in your DMs!',
+                flags: MessageFlags.Ephemeral,
+              });
+            } catch {
+              await interaction.reply({
+                content: 'I could not DM you. Please enable DMs from server members and try again.',
+                flags: MessageFlags.Ephemeral,
+              });
+            }
+            return;
+          }
+
+          if (interaction.customId.startsWith('victim_apply_ready:')) {
+            const guildId = interaction.customId.split(':')[1];
+            await interaction.update({ components: [] });
+            await runDmInterview(client, guildId, interaction.user, interaction.message);
+            return;
+          }
+
+          if (interaction.customId.startsWith('victim_apply_abort:')) {
+            const guildId = interaction.customId.split(':')[1];
+            client.__pendingSubmissions?.delete(`${interaction.user.id}:${guildId}`);
+            client.__activeApplications?.delete(interaction.user.id);
+            await interaction.update({
+              content: 'Application cancelled.',
+              embeds: [],
+              components: [],
+            });
+            return;
+          }
+
+          if (interaction.customId.startsWith('victim_apply_cancel:')) {
+            const guildId = interaction.customId.split(':')[1];
+            client.__pendingSubmissions?.delete(`${interaction.user.id}:${guildId}`);
+            await interaction.update({
+              content: 'Application cancelled.',
+              embeds: [],
+              components: [],
+            });
+            return;
+          }
+
+          if (interaction.customId.startsWith('victim_apply_submit:')) {
+            const guildId = interaction.customId.split(':')[1];
+            const key = `${interaction.user.id}:${guildId}`;
+            const pending = client.__pendingSubmissions?.get(key);
+
+            if (!pending) {
+              return interaction.update({
+                content: 'No pending application found to submit.',
+                embeds: [],
+                components: [],
+              });
+            }
+
+            client.__pendingSubmissions.delete(key);
+
+            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            if (!pool) {
+              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+            }
+
+            await pool.query(APPLY_TABLE_SQL);
+            const appId = `${guildId}_${interaction.user.id}_${Date.now()}`;
+
+            await pool.query(
+              `INSERT INTO victim_team_applications (app_id, guild_id, user_id, answers_json, status, created_at)
+               VALUES ($1, $2, $3, $4, 'pending', $5)`,
+              [appId, guildId, interaction.user.id, JSON.stringify(pending.answers), Date.now()]
+            );
+
+            const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
+            const submitChannel = guild?.channels?.cache?.find((c) => c.name === APPLY_SUBMISSIONS_CHANNEL_NAME);
+
+            if (submitChannel) {
+              const member = await guild.members.fetch(interaction.user.id).catch(() => null);
+              const recruiterRole = guild.roles.cache.find(
+                (r) => r.name.trim() === APPLY_RECRUITER_ROLE_NAME.trim()
+              );
+              const recruiterPing = recruiterRole ? `<@&${recruiterRole.id}>` : APPLY_RECRUITER_ROLE_NAME;
+
+              const fields = APPLY_QUESTIONS.map((q, idx) => ({
+                name: `Q${idx + 1}. ${q}`,
+                value: String(pending.answers[idx] || 'N/A').slice(0, 1024),
+                inline: false,
+              }));
+
+              const appEmbed = new EmbedBuilder()
+                .setColor(0x2ecc71)
+                .setAuthor({
+                  name: `${interaction.user.username} (${interaction.user.id})`,
+                  iconURL: interaction.user.displayAvatarURL(),
+                })
+                .setTitle('VICTIM — NEW RECRUITMENT APPLICATION')
+                .addFields(
+                  { name: 'Applicant', value: `${member || interaction.user}`, inline: false },
+                  ...fields
+                );
+
+              const decisionRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                  .setCustomId(`apply_accept:${appId}`)
+                  .setLabel('Accept')
+                  .setStyle(ButtonStyle.Success),
+                new ButtonBuilder()
+                  .setCustomId(`apply_decline:${appId}`)
+                  .setLabel('Decline')
+                  .setStyle(ButtonStyle.Danger)
+              );
+
+              await submitChannel.send({
+                content: recruiterPing,
+                embeds: [appEmbed],
+                components: [decisionRow],
+                allowedMentions: recruiterRole ? { roles: [recruiterRole.id] } : undefined,
+              });
+            }
+
+            const submittedEmbed = new EmbedBuilder()
+              .setColor(0x2ecc71)
+              .setTitle('APPLICATION SUBMITTED!')
+              .setDescription(
+                'Your application has been sent to **VICTIM** recruiters for review.\n' +
+                'You will receive a DM here once a decision been made!'
+              );
+
+            await interaction.update({
+              embeds: [submittedEmbed],
+              components: [],
+            });
+            return;
+          }
+
+          if (interaction.customId.startsWith('apply_accept:') || interaction.customId.startsWith('apply_decline:')) {
+            const isAccept = interaction.customId.startsWith('apply_accept:');
+            const appId = interaction.customId.split(':')[1];
+
+            const hasRecruiterRole = interaction.member?.roles?.cache?.some(
+              (r) => r.name === APPLY_RECRUITER_ROLE_NAME
+            );
+            if (!hasRecruiterRole) {
+              return interaction.reply({
+                content: `Only **${APPLY_RECRUITER_ROLE_NAME}** can accept or decline applications.`,
+                flags: MessageFlags.Ephemeral,
+              });
+            }
+
+            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            if (!pool) {
+              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+            }
+
+            await pool.query(APPLY_TABLE_SQL);
+            const res = await pool.query(
+              `SELECT * FROM victim_team_applications WHERE app_id = $1`,
+              [appId]
+            );
+            const row = res.rows?.[0];
+            if (!row) {
+              return interaction.reply({ content: 'Application record not found.', flags: MessageFlags.Ephemeral });
+            }
+            if (row.status !== 'pending') {
+              return interaction.reply({
+                content: `This application has already been **${row.status}**.`,
+                flags: MessageFlags.Ephemeral,
+              });
+            }
+
+            const now = Date.now();
+            await pool.query(
+              `UPDATE victim_team_applications
+               SET status = $1, decided_by = $2, decided_at = $3
+               WHERE app_id = $4`,
+              [isAccept ? 'accepted' : 'declined', interaction.user.id, now, appId]
+            );
+
+            const targetMember = await interaction.guild.members.fetch(row.user_id).catch(() => null);
+            const applicantUser = await client.users.fetch(row.user_id).catch(() => null);
+            const applicantName = applicantUser?.username || targetMember?.user?.username || 'Member';
+            const teamRole = interaction.guild.roles.cache.find((r) => r.name === APPLY_TEAM_ROLE_NAME);
+            const roleMention = teamRole ? `<@&${teamRole.id}>` : APPLY_TEAM_ROLE_NAME;
+
+            let newNick = `${APPLY_NICK_PREFIX}${applicantName}`;
+            if (isAccept && targetMember) {
+              if (teamRole) {
+                await targetMember.roles.add(teamRole, `Accepted into VICTIM by ${interaction.user.tag}`).catch(() => {});
+              }
+
+              const baseName = (targetMember.displayName || applicantName)
+                .replace(/^(VM|V8)\s*\|\s*/i, '')
+                .trim();
+              newNick = `${APPLY_NICK_PREFIX}${baseName}`.slice(0, 32);
+              await targetMember.setNickname(newNick, `VICTIM recruitment accepted by ${interaction.user.tag}`).catch(() => {});
+            }
+
+            const origEmbed = interaction.message.embeds?.[0];
+            const updatedEmbed = origEmbed
+              ? EmbedBuilder.from(origEmbed)
+                  .setColor(isAccept ? 0x2ecc71 : 0xe74c3c)
+                  .addFields({
+                    name: 'Decision',
+                    value: isAccept
+                      ? `Accepted by ${interaction.user}`
+                      : `Declined by ${interaction.user}`,
+                    inline: false,
+                  })
+              : null;
+
+            await interaction.update({
+              embeds: updatedEmbed ? [updatedEmbed] : interaction.message.embeds,
+              components: [],
+            });
+
+            if (applicantUser) {
+              try {
+                if (isAccept) {
+                  const dmEmbed = new EmbedBuilder()
+                    .setColor(0x2ecc71)
+                    .setTitle('WELCOME TO VICTIM — APPLICATION ACCEPTED!')
+                    .setDescription(
+                      `Congratulations **${applicantName}**, your application to join **VICTIM** has been **Accepted**.\n\n` +
+                      `Your server nickname has been updated to **${newNick}** and you have been given the **${APPLY_TEAM_ROLE_NAME}** role.\n\n` +
+                      `**VICTIM Instructions**\n` +
+                      `• Join VC on time whenever war or scrim announcements are posted.\n` +
+                      `• Always follow the War IGL callouts during matches.\n` +
+                      `• Maintain discipline and respect all members & management.\n\n` +
+                      `**Unlocked Bot Commands**\n` +
+                      `You now have access to the following VICTIM commands:\n` +
+                      `• \`/inactive\` — Submit a Leave of Absence (LOA) request when you can't play.\n` +
+                      `• \`/points_lb\` — Check the weekly points & promotion leaderboard.`
+                    )
+                    .addFields({ name: 'Accepted By', value: interaction.user.username, inline: false });
+
+                  await applicantUser.send({ embeds: [dmEmbed] });
+                } else {
+                  const rejectEmbed = new EmbedBuilder()
+                    .setColor(0xe74c3c)
+                    .setTitle('VICTIM — APPLICATION DECLINED')
+                    .setDescription(
+                      `Hello **${applicantName}**, your application to join **VICTIM** has been **Declined** by management.\n\n` +
+                      `You can apply again later or create a ticket if you need more details.`
+                    )
+                    .addFields({ name: 'Reviewed By', value: interaction.user.username, inline: false });
+
+                  await applicantUser.send({ embeds: [rejectEmbed] });
+                }
+              } catch {}
+            }
+
+            if (isAccept) {
+              const resultsChannel = interaction.guild.channels.cache.find(
+                (c) => c.name === APPLY_RESULTS_CHANNEL_NAME
+              );
+              if (resultsChannel) {
+                const avatarUrl = applicantUser?.displayAvatarURL() || targetMember?.user?.displayAvatarURL();
+                const resultEmbed = new EmbedBuilder()
+                  .setColor(0x2ecc71)
+                  .setTitle('NEW MEMBER\nRECRUITED — VICTIM')
+                  .setDescription(
+                    `**${newNick}** has been officially recruited into **VICTIM**!`
+                  )
+                  .addFields(
+                    { name: 'Recruited Member', value: `${targetMember || applicantUser || newNick}`, inline: false },
+                    { name: 'Recruited By', value: `${interaction.user}`, inline: false },
+                    { name: 'Role Assigned', value: roleMention, inline: false }
+                  );
+
+                if (avatarUrl) {
+                  resultEmbed.setThumbnail(avatarUrl);
+                }
+
+                await resultsChannel.send({
+                  content: `Welcome **${newNick}** to **VICTIM**!`,
+                  embeds: [resultEmbed],
+                });
+              }
+            }
+
+            return;
+          }
+
+          if (interaction.customId.startsWith('inactive_accept:') || interaction.customId.startsWith('inactive_decline:')) {
+            const isAccept = interaction.customId.startsWith('inactive_accept:');
+            const requestId = interaction.customId.split(':')[1];
+
+            const hasStaffRole = interaction.member?.roles?.cache?.some((r) => LOA_STAFF_ROLES.includes(r.name));
+            if (!hasStaffRole) {
+              return interaction.reply({
+                content: `Only **${LOA_STAFF_ROLES.join(', ')}** can review LOA requests.`,
+                flags: MessageFlags.Ephemeral,
+              });
+            }
+
+            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            if (!pool) {
+              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+            }
+
+            await pool.query(LOA_TABLE_SQL);
+
+            const res = await pool.query(
+              `SELECT * FROM victim_inactive_requests WHERE request_id = $1`,
+              [requestId]
+            );
+            const row = res.rows?.[0];
+            if (!row) {
+              return interaction.reply({ content: 'LOA request record not found.', flags: MessageFlags.Ephemeral });
+            }
+            if (row.status !== 'pending') {
+              return interaction.reply({
+                content: `This request has already been **${row.status}**.`,
+                flags: MessageFlags.Ephemeral,
+              });
+            }
+
+            const now = Date.now();
+            const durationMs = Number(row.duration_ms) || 0;
+            const expiresAt = isAccept && durationMs > 0 ? now + durationMs : null;
+
+            await pool.query(
+              `UPDATE victim_inactive_requests
+               SET status = $1, decided_by = $2, decided_at = $3, expires_at = $4
+               WHERE request_id = $5`,
+              [isAccept ? 'accepted' : 'declined', interaction.user.id, now, expiresAt, requestId]
+            );
+
+            let roleNote = '';
+            const targetMember = await interaction.guild.members.fetch(row.user_id).catch(() => null);
+            const applicantUser = await client.users.fetch(row.user_id).catch(() => null);
+            const applicantName = applicantUser?.username || targetMember?.user?.username || 'Member';
+
+            if (isAccept && targetMember) {
+              const leaveRole = interaction.guild.roles.cache.find((r) => r.name === LOA_LEAVE_ROLE_NAME);
+              if (leaveRole) {
+                await targetMember.roles.add(leaveRole, `Approved LOA by ${interaction.user.tag}`).catch(() => {
+                  roleNote = ` • Could not assign **${LOA_LEAVE_ROLE_NAME}** role`;
+                });
+              } else {
+                roleNote = ` • Role **${LOA_LEAVE_ROLE_NAME}** not found`;
+              }
+            }
+
+            const origEmbed = interaction.message.embeds?.[0];
+            const updatedEmbed = origEmbed
+              ? EmbedBuilder.from(origEmbed)
+                  .setColor(isAccept ? 0x2ecc71 : 0xe74c3c)
+                  .spliceFields(3, 1, {
+                    name: 'Status',
+                    value: isAccept
+                      ? `Accepted by ${interaction.user}${roleNote}`
+                      : `Declined by ${interaction.user}`,
+                    inline: false,
+                  })
+              : null;
+
+            await interaction.update({
+              embeds: updatedEmbed ? [updatedEmbed] : interaction.message.embeds,
+              components: [],
+            });
+
+            if (applicantUser) {
+              try {
+                if (isAccept) {
+                  const dmEmbed = new EmbedBuilder()
+                    .setColor(0x2ecc71)
+                    .setTitle('VICTIM — INACTIVE REQUEST APPROVED')
+                    .setDescription(
+                      `Hello **${applicantName}**, your Leave of Absence (LOA) request has been **Approved** by management.\n\n` +
+                      `You have been assigned the **${LOA_LEAVE_ROLE_NAME}** role for the duration of your leave. Take care and let us know once you are back!`
+                    )
+                    .addFields(
+                      { name: 'Duration', value: String(row.duration_text || 'N/A'), inline: false },
+                      { name: 'Approved By', value: interaction.user.username, inline: false },
+                      { name: 'Reason', value: String(row.reason || 'N/A'), inline: false }
+                    );
+                  await applicantUser.send({ embeds: [dmEmbed] });
+                } else {
+                  const dmEmbed = new EmbedBuilder()
+                    .setColor(0xe74c3c)
+                    .setTitle('VICTIM — INACTIVE REQUEST DECLINED')
+                    .setDescription(
+                      `Hello **${applicantName}**, your Leave of Absence (LOA) request has been **Declined** by management.\n\n` +
+                      `If you have an urgent situation or need further clarification, please create a ticket in the server.`
+                    )
+                    .addFields(
+                      { name: 'Requested Duration', value: String(row.duration_text || 'N/A'), inline: false },
+                      { name: 'Reviewed By', value: interaction.user.username, inline: false },
+                      { name: 'Reason', value: String(row.reason || 'N/A'), inline: false }
+                    );
+                  await applicantUser.send({ embeds: [dmEmbed] });
+                }
+              } catch {}
+            }
+
+            return;
+          }
+
           if (interaction.customId.startsWith('shared_todo_')) {
             const parts = interaction.customId.split('_');
             const buttonType = parts.slice(0, 3).join('_');
