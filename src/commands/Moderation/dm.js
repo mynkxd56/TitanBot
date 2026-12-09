@@ -1,110 +1,66 @@
-import { SlashCommandBuilder, PermissionFlagsBits, PermissionsBitField, ChannelType, MessageFlags } from 'discord.js';
-import { createEmbed, successEmbed, infoEmbed, warningEmbed } from '../../utils/embeds.js';
-import { logEvent } from '../../utils/moderation.js';
-import { logger } from '../../utils/logger.js';
-import { sanitizeMarkdown } from '../../utils/validation.js';
+import { SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
 
-import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
-export default {
-    data: new SlashCommandBuilder()
-        .setName("dm")
-        .setDescription("Send a direct message to a user (Staff only)")
-        .addUserOption(option =>
-            option
-                .setName("user")
-                .setDescription("The user to send a DM to")
-                .setRequired(true)
-        )
-        .addStringOption(option =>
-            option
-                .setName("message")
-                .setDescription("The message to send")
-                .setRequired(true)
-        )
-        .addBooleanOption(option =>
-            option
-                .setName("anonymous")
-                .setDescription("Send the message anonymously (default: false)")
-                .setRequired(false)
-        )
-        .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-        .setDMPermission(false),
-    category: "moderation",
+const TEAM_ROLE = '[+] VICTIM';
+const ALLOWED_ROLES = ['[+] Manager', '[+] Co Owner', '[+] Co Founder'];
 
-    async execute(interaction, config, client) {
-        const deferSuccess = await InteractionHelper.safeDefer(interaction);
-        if (!deferSuccess) {
-            logger.warn(`DM interaction defer failed`, {
-                userId: interaction.user.id,
-                guildId: interaction.guildId,
-                commandName: 'dm'
-            });
-            return;
-        }
+const dmCommand = {
+  data: new SlashCommandBuilder()
+    .setName('dm')
+    .setDescription('Send a plain message to all members with the [+] VICTIM role')
+    .addStringOption(option =>
+      option
+        .setName('message')
+        .setDescription('Exact message to send in DM')
+        .setRequired(true)
+    ),
 
-    const targetUser = interaction.options.getUser("user");
-        const message = interaction.options.getString("message");
-        const anonymous = interaction.options.getBoolean("anonymous") || false;
+  async execute(interaction) {
+    await interaction.deferReply({ ephemeral: true });
 
-        try {
-            
-            if (message.length > 2000) {
-                return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: 'Messages must be under 2000 characters.' });
-            }
+    const member = interaction.member;
+    const isAdmin = member?.permissions?.has(PermissionFlagsBits.Administrator);
+    const hasAllowedRole = member?.roles?.cache?.some(r => ALLOWED_ROLES.includes(r.name));
 
-            if (targetUser.bot) {
-                return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: 'You cannot send DMs to bot accounts.' });
-            }
-
-            const sanitized = sanitizeMarkdown(message);
-
-            const dmChannel = await targetUser.createDM();
-            
-            await dmChannel.send({
-                embeds: [
-                    successEmbed(
-                        anonymous ? "Message from the Staff Team" : `Message from ${interaction.user.tag}`,
-                        sanitized
-                    ).setFooter({
-                        text: `You cannot reply to this message. | Logger ID: ${interaction.id}`
-                    })
-                ]
-            });
-
-            await logEvent({
-                client: interaction.client,
-                guild: interaction.guild,
-                event: {
-                    action: "DM Sent",
-                    target: `${targetUser.tag} (${targetUser.id})`,
-                    executor: `${interaction.user.tag} (${interaction.user.id})`,
-                    reason: `Anonymous: ${anonymous ? 'Yes' : 'No'}`,
-                    metadata: {
-                        userId: targetUser.id,
-                        moderatorId: interaction.user.id,
-                        anonymous,
-                        messageLength: sanitized.length
-                    }
-                }
-            });
-
-            return await InteractionHelper.safeEditReply(interaction, {
-                embeds: [
-                    successEmbed(
-                        "DM Sent",
-                        `Successfully sent a message to ${targetUser.tag}`
-                    ),
-                ],
-            });
-        } catch (error) {
-            logger.error('DM command error:', error);
-            
-if (error.code === 50007) {
-                return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: `Could not send a DM to ${targetUser.tag}. They may have DMs disabled.` });
-            }
-            
-            return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: `Failed to send DM: ${error.message}` });
-        }
+    if (!isAdmin && !hasAllowedRole) {
+      return interaction.editReply(
+        '❌ Only **Administrator**, **[+] Manager**, **[+] Co Owner**, or **[+] Co Founder** can use this command.'
+      );
     }
+
+    const text = interaction.options.getString('message');
+    const role = interaction.guild.roles.cache.find(r => r.name === TEAM_ROLE);
+
+    if (!role) {
+      return interaction.editReply(`❌ Role "${TEAM_ROLE}" not found in this server.`);
+    }
+
+    await interaction.guild.members.fetch().catch(() => {});
+    const targets = interaction.guild.members.cache.filter(
+      m => !m.user.bot && m.roles.cache.has(role.id)
+    );
+
+    if (targets.size === 0) {
+      return interaction.editReply(`❌ No non-bot members found with the **${TEAM_ROLE}** role.`);
+    }
+
+    let sent = 0;
+    let failed = 0;
+
+    for (const [, targetMember] of targets) {
+      try {
+        await targetMember.send({ content: text });
+        sent++;
+      } catch {
+        failed++;
+      }
+    }
+
+    await interaction.editReply(
+      `✅ Sent to **${sent}** member(s) with **${TEAM_ROLE}** role.${failed ? ` (${failed} failed)` : ''}`
+    );
+  },
 };
+
+export const data = dmCommand.data;
+export const execute = dmCommand.execute;
+export default dmCommand;
