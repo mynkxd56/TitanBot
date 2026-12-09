@@ -6,11 +6,11 @@ const ALLOWED_ROLES = ['[+] Manager', '[+] Co Owner', '[+] Co Founder'];
 const dmCommand = {
   data: new SlashCommandBuilder()
     .setName('dm')
-    .setDescription('Send a plain DM to all members with the [+] VICTIM role')
+    .setDescription('Send a plain message to all members with the [+] VICTIM role')
     .addStringOption(option =>
       option
         .setName('message')
-        .setDescription('Message to send in DM')
+        .setDescription('Exact message to send in DM')
         .setRequired(true)
     ),
 
@@ -35,7 +35,6 @@ const dmCommand = {
     }
 
     await interaction.guild.members.fetch().catch(() => {});
-
     const targets = interaction.guild.members.cache.filter(
       m => !m.user.bot && m.roles.cache.has(role.id)
     );
@@ -49,7 +48,7 @@ const dmCommand = {
 
     for (const [, targetMember] of targets) {
       try {
-        await targetMember.send(text);
+        await targetMember.send({ content: text });
         sent++;
       } catch {
         failed++;
@@ -57,7 +56,7 @@ const dmCommand = {
     }
 
     await interaction.editReply(
-      `✅ Plain DM sent to **${sent}** member(s) with **${TEAM_ROLE}** role.${failed ? ` (${failed} failed)` : ''}`
+      `✅ Sent to **${sent}** member(s) with **${TEAM_ROLE}** role.${failed ? ` (${failed} failed)` : ''}`
     );
   },
 };
