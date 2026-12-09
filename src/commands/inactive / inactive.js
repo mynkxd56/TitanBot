@@ -17,7 +17,6 @@ function parseDurationToMs(input) {
 
   const value = parseInt(match[1], 10);
   const unit = match[2];
-
   if (!Number.isFinite(value) || value <= 0) return null;
 
   const multipliers = {
@@ -61,7 +60,7 @@ function getNoticeChannel(guild) {
 
 const command = {
   data: new SlashCommandBuilder()
-    .setName('loa')
+    .setName('inactive')
     .setDescription('Submit a VICTIM inactive (LOA) request')
     .addStringOption((opt) =>
       opt
@@ -104,7 +103,6 @@ const command = {
 
     try {
       await ensureInactiveTable(pool);
-
       const requestId = `${interaction.guildId}_${interaction.user.id}_${Date.now()}`;
 
       await pool.query(
