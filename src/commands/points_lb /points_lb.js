@@ -6,7 +6,7 @@ const STAFF_ROLES = ['[+] Manager', '[+] Co Owner', '[+] Co Founder'];
 function getCurrentWeekKey() {
   const now = new Date();
   const utcDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const day = utcDate.getUTCDay(); // 0 = Sun, 1 = Mon ...
+  const day = utcDate.getUTCDay();
   const diffToMonday = day === 0 ? -6 : 1 - day;
   utcDate.setUTCDate(utcDate.getUTCDate() + diffToMonday);
   return utcDate.toISOString().slice(0, 10);
@@ -60,7 +60,6 @@ const pointsLbCommand = {
     try {
       await ensurePointsTable(pool);
 
-      // Reset points when a new Monday week begins
       await pool.query(
         `UPDATE victim_war_points
          SET total_points = 0, daily_points = 0, week_key = $2
