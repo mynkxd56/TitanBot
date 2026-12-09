@@ -77,13 +77,23 @@ const APPLY_TABLE_SQL = `
   )
 `;
 
+function getDbPool(interaction, client) {
+  return (
+    client?.db?.db?.pool ||
+    client?.db?.pool ||
+    interaction?.client?.db?.db?.pool ||
+    interaction?.client?.db?.pool ||
+    null
+  );
+}
+
 function startLoaExpiryWatcher(client) {
   if (!client || client.__loaExpiryWatcherStarted) return;
   client.__loaExpiryWatcherStarted = true;
 
   setInterval(async () => {
     try {
-      const pool = client?.db?.db?.pool || client?.db?.pool;
+      const pool = getDbPool(null, client);
       if (!pool) return;
 
       await pool.query(LOA_TABLE_SQL);
@@ -103,7 +113,10 @@ function startLoaExpiryWatcher(client) {
           [row.request_id]
         );
 
-        const guild = client.guilds.cache.get(row.guild_id) || await client.guilds.fetch(row.guild_id).catch(() => null);
+        const guild =
+          client.guilds.cache.get(row.guild_id) ||
+          (await client.guilds.fetch(row.guild_id).catch(() => null));
+
         if (guild) {
           const member = await guild.members.fetch(row.user_id).catch(() => null);
           const leaveRole = guild.roles.cache.find((r) => r.name === LOA_LEAVE_ROLE_NAME);
@@ -119,7 +132,7 @@ function startLoaExpiryWatcher(client) {
             .setTitle('VICTIM — INACTIVE REQUEST COMPLETED')
             .setDescription(
               `Hello **${user.username}**, your Leave of Absence (**${row.duration_text}**) has ended and your request is now **Completed**.\n\n` +
-              `Your **${LOA_LEAVE_ROLE_NAME}** role has been removed. Welcome back!`
+                `Your **${LOA_LEAVE_ROLE_NAME}** role has been removed. Welcome back!`
             )
             .addFields(
               { name: 'Duration', value: String(row.duration_text || 'N/A'), inline: false },
@@ -140,11 +153,13 @@ async function runDmInterview(client, guildId, applicantUser, promptMessage) {
   }
 
   if (client.__activeApplications.has(applicantUser.id)) {
-    return promptMessage.edit({
-      content: 'You already have an active application in progress.',
-      embeds: [],
-      components: [],
-    }).catch(() => {});
+    return promptMessage
+      .edit({
+        content: 'You already have an active application in progress.',
+        embeds: [],
+        components: [],
+      })
+      .catch(() => {});
   }
 
   client.__activeApplications.set(applicantUser.id, true);
@@ -212,6 +227,40 @@ async function runDmInterview(client, guildId, applicantUser, promptMessage) {
   }
 }
 
+async function handleSelectMenuWithArgs(interaction, client, args, traceContext) {
+  const [customId] = interaction.customId.split(':');
+  const selectMenu = client.selectMenus.get(customId);
+
+  if (!selectMenu) {
+    if (!interaction.customId.includes(':') || isCollectorManagedComponent(customId)) {
+      return;
+    }
+
+    throw createError(
+      `No select menu handler found for ${customId}`,
+      ErrorTypes.CONFIGURATION,
+      'This select menu is not available.',
+      withTraceContext({ customId }, traceContext)
+    );
+  }
+
+  try {
+    await selectMenu.execute(interaction, client, args);
+  } catch (error) {
+    await handleInteractionError(
+      interaction,
+      error,
+      withTraceContext(
+        {
+          type: 'select_menu',
+          customId: interaction.customId,
+        },
+        traceContext
+      )
+    );
+  }
+}
+
 const COMMAND_ERROR_SUBTYPES = {
   warn: 'warn_failed',
   kick: 'kick_failed',
@@ -234,7 +283,7 @@ function withTraceContext(context = {}, traceContext = {}) {
     guildId: context.guildId || traceContext.guildId,
     userId: context.userId || traceContext.userId,
     command: context.commandName || traceContext.command,
-    ...context
+    ...context,
   };
 }
 
@@ -259,13 +308,19 @@ export default {
               traceId: interactionTraceContext.traceId,
               guildId: interaction.guildId,
               userId: interaction.user?.id,
-              command: interaction.commandName
+              command: interaction.commandName,
             });
 
-            validateChatInputPayloadOrThrow(interaction, withTraceContext({
-              type: 'command_input_validation',
-              commandName: interaction.commandName
-            }, interactionTraceContext));
+            validateChatInputPayloadOrThrow(
+              interaction,
+              withTraceContext(
+                {
+                  type: 'command_input_validation',
+                  commandName: interaction.commandName,
+                },
+                interactionTraceContext
+              )
+            );
 
             const command = client.commands.get(interaction.commandName);
 
@@ -292,7 +347,10 @@ export default {
                 `Feature disabled for category ${command.category}`,
                 ErrorTypes.CONFIGURATION,
                 getBotMessage('commandDisabled'),
-                withTraceContext({ commandName: interaction.commandName, category: command.category }, interactionTraceContext)
+                withTraceContext(
+                  { commandName: interaction.commandName, category: command.category },
+                  interactionTraceContext
+                )
               );
             }
 
@@ -307,41 +365,58 @@ export default {
                   `Default command cooldown active for ${interaction.commandName}`,
                   ErrorTypes.RATE_LIMIT,
                   getBotMessage('cooldownActive', { time: `${remainingSec}s` }),
-                  withTraceContext({ commandName: interaction.commandName, remainingSec }, interactionTraceContext)
+                  withTraceContext(
+                    { commandName: interaction.commandName, remainingSec },
+                    interactionTraceContext
+                  )
                 );
               }
 
               client.cooldowns.set(cooldownKey, Date.now() + defaultCooldownSec * 1000);
             }
 
-            const abuseProtection = await enforceAbuseProtection(interaction, command, interaction.commandName);
+            const abuseProtection = await enforceAbuseProtection(
+              interaction,
+              command,
+              interaction.commandName
+            );
             if (!abuseProtection.allowed) {
               const formattedCooldown = formatCooldownDuration(abuseProtection.remainingMs);
               throw createError(
                 `Risky command cooldown active for ${interaction.commandName}`,
                 ErrorTypes.RATE_LIMIT,
                 `This command is on cooldown. Please wait ${formattedCooldown} before trying again.`,
-                withTraceContext({
-                  commandName: interaction.commandName,
-                  subtype: 'command_cooldown',
-                  expected: true,
-                  cooldownMs: abuseProtection.remainingMs,
-                  cooldownWindowMs: abuseProtection.policy?.windowMs,
-                  cooldownMaxAttempts: abuseProtection.policy?.maxAttempts
-                }, interactionTraceContext)
+                withTraceContext(
+                  {
+                    commandName: interaction.commandName,
+                    subtype: 'command_cooldown',
+                    expected: true,
+                    cooldownMs: abuseProtection.remainingMs,
+                    cooldownWindowMs: abuseProtection.policy?.windowMs,
+                    cooldownMaxAttempts: abuseProtection.policy?.maxAttempts,
+                  },
+                  interactionTraceContext
+                )
               );
             }
 
             let guildConfig = null;
             if (interaction.guild) {
-              guildConfig = await getGuildConfig(client, interaction.guild.id, interactionTraceContext);
+              guildConfig = await getGuildConfig(
+                client,
+                interaction.guild.id,
+                interactionTraceContext
+              );
               const accessKey = resolveSlashAccessKey(interaction);
               if (!(await isCommandEnabled(client, interaction.guild.id, accessKey, command.category))) {
                 throw createError(
                   `Command ${accessKey} is disabled in this guild`,
                   ErrorTypes.CONFIGURATION,
                   'This command has been disabled for this server.',
-                  withTraceContext({ commandName: accessKey, guildId: interaction.guild.id }, interactionTraceContext)
+                  withTraceContext(
+                    { commandName: accessKey, guildId: interaction.guild.id },
+                    interactionTraceContext
+                  )
                 );
               }
             }
@@ -356,11 +431,19 @@ export default {
 
             await command.execute(interaction, guildConfig, client);
           } catch (error) {
-            await handleInteractionError(interaction, error, withTraceContext({
-              type: 'command',
-              commandName: interaction.commandName,
-              subtype: COMMAND_ERROR_SUBTYPES[interaction.commandName] || error?.context?.subtype,
-            }, interactionTraceContext));
+            await handleInteractionError(
+              interaction,
+              error,
+              withTraceContext(
+                {
+                  type: 'command',
+                  commandName: interaction.commandName,
+                  subtype:
+                    COMMAND_ERROR_SUBTYPES[interaction.commandName] || error?.context?.subtype,
+                },
+                interactionTraceContext
+              )
+            );
           }
         } else if (interaction.isAutocomplete()) {
           const autocompleteCommand = client.commands.get(interaction.commandName);
@@ -379,29 +462,30 @@ export default {
           }
 
           const focusedOption = interaction.options.getFocused(true);
-          
+
           if (interaction.commandName === 'apply' && focusedOption.name === 'application') {
             try {
               const { getApplicationRoles } = await import('../utils/database.js');
               const roles = await getApplicationRoles(client, interaction.guildId);
               const roleName = interaction.options.getString('application', false);
 
-              const filtered = roles.filter(role =>
-                role.enabled !== false && 
-                role.name.toLowerCase().startsWith(roleName?.toLowerCase() || '')
+              const filtered = roles.filter(
+                (role) =>
+                  role.enabled !== false &&
+                  role.name.toLowerCase().startsWith(roleName?.toLowerCase() || '')
               );
-              
+
               await interaction.respond(
-                filtered.slice(0, 25).map(role => ({
+                filtered.slice(0, 25).map((role) => ({
                   name: `${role.name}${role.enabled === false ? ' (disabled)' : ''}`,
-                  value: role.name
+                  value: role.name,
                 }))
               );
             } catch (error) {
               logger.error('Error handling autocomplete:', {
                 error: error.message,
                 guildId: interaction.guildId,
-                commandName: interaction.commandName
+                commandName: interaction.commandName,
               });
               await interaction.respond([]);
             }
@@ -411,32 +495,35 @@ export default {
               const roles = await getApplicationRoles(client, interaction.guildId);
               const appName = interaction.options.getString('application', false);
 
-              const filtered = roles.filter(role =>
+              const filtered = roles.filter((role) =>
                 role.name.toLowerCase().startsWith(appName?.toLowerCase() || '')
               );
-              
+
               await interaction.respond(
-                filtered.slice(0, 25).map(role => ({
+                filtered.slice(0, 25).map((role) => ({
                   name: `${role.name}${role.enabled === false ? ' (disabled)' : ''}`,
-                  value: role.name
+                  value: role.name,
                 }))
               );
             } catch (error) {
               logger.error('Error handling app-admin autocomplete:', {
                 error: error.message,
                 guildId: interaction.guildId,
-                commandName: interaction.commandName
+                commandName: interaction.commandName,
               });
               await interaction.respond([]);
             }
           } else if (interaction.commandName === 'reactroles' && focusedOption.name === 'panel') {
             try {
-              const { getAllReactionRoleMessages, deleteReactionRoleMessage } = await import('../services/reactionRoleService.js');
+              const {
+                getAllReactionRoleMessages,
+                deleteReactionRoleMessage,
+              } = await import('../services/reactionRoleService.js');
               const guildId = interaction.guildId;
               const guild = interaction.guild;
-              
-              let panels = await getAllReactionRoleMessages(client, guildId);
-              
+
+              const panels = await getAllReactionRoleMessages(client, guildId);
+
               if (!panels || panels.length === 0) {
                 await interaction.respond([]);
                 return;
@@ -447,13 +534,13 @@ export default {
                 if (!panel.messageId || !panel.channelId) {
                   continue;
                 }
-                
+
                 const channel = guild.channels.cache.get(panel.channelId);
                 if (!channel) {
                   await deleteReactionRoleMessage(client, guildId, panel.messageId).catch(() => {});
                   continue;
                 }
-                
+
                 const msg = await channel.messages.fetch(panel.messageId).catch(() => null);
                 if (!msg) {
                   await deleteReactionRoleMessage(client, guildId, panel.messageId).catch(() => {});
@@ -461,41 +548,40 @@ export default {
                 }
                 validPanels.push(panel);
               }
-              
+
               if (validPanels.length === 0) {
                 await interaction.respond([]);
                 return;
               }
-              
+
               const choices = await Promise.all(
-                validPanels.slice(0, 25).map(async panel => {
+                validPanels.slice(0, 25).map(async (panel) => {
                   try {
                     const channel = guild.channels.cache.get(panel.channelId);
                     if (!channel) return null;
-                    
+
                     const msg = await channel.messages.fetch(panel.messageId).catch(() => null);
                     if (!msg) return null;
-                    
+
                     const title = msg?.embeds?.[0]?.title ?? 'Untitled Panel';
                     const channelName = channel?.name ?? 'unknown';
-                    
+
                     return {
                       name: `${title} (${channelName})`.substring(0, 100),
-                      value: panel.messageId
+                      value: panel.messageId,
                     };
-                  } catch (e) {
+                  } catch {
                     return null;
                   }
                 })
               );
-              
-              const validChoices = choices.filter(c => c !== null);
-              await interaction.respond(validChoices);
+
+              await interaction.respond(choices.filter((c) => c !== null));
             } catch (error) {
               logger.error('Error handling reactroles autocomplete:', {
                 error: error.message,
                 guildId: interaction.guildId,
-                commandName: interaction.commandName
+                commandName: interaction.commandName,
               });
               await interaction.respond([]);
             }
@@ -507,8 +593,8 @@ export default {
               .setTitle('VICTIM — APPLICATION INTERVIEW')
               .setDescription(
                 `Hello **${interaction.user.username}**, welcome to the **VICTIM** recruitment process!\n\n` +
-                `You will be asked **${APPLY_QUESTIONS.length} questions** one by one. Reply with your answer after each question.\n\n` +
-                `Are you ready to begin?`
+                  `You will be asked **${APPLY_QUESTIONS.length} questions** one by one. Reply with your answer after each question.\n\n` +
+                  `Are you ready to begin?`
               );
 
             const row = new ActionRowBuilder().addComponents(
@@ -544,21 +630,15 @@ export default {
             return;
           }
 
-          if (interaction.customId.startsWith('victim_apply_abort:')) {
+          if (
+            interaction.customId.startsWith('victim_apply_abort:') ||
+            interaction.customId.startsWith('victim_apply_cancel:')
+          ) {
             const guildId = interaction.customId.split(':')[1];
             client.__pendingSubmissions?.delete(`${interaction.user.id}:${guildId}`);
-            client.__activeApplications?.delete(interaction.user.id);
-            await interaction.update({
-              content: 'Application cancelled.',
-              embeds: [],
-              components: [],
-            });
-            return;
-          }
-
-          if (interaction.customId.startsWith('victim_apply_cancel:')) {
-            const guildId = interaction.customId.split(':')[1];
-            client.__pendingSubmissions?.delete(`${interaction.user.id}:${guildId}`);
+            if (interaction.customId.startsWith('victim_apply_abort:')) {
+              client.__activeApplications?.delete(interaction.user.id);
+            }
             await interaction.update({
               content: 'Application cancelled.',
               embeds: [],
@@ -582,9 +662,12 @@ export default {
 
             client.__pendingSubmissions.delete(key);
 
-            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            const pool = getDbPool(interaction, client);
             if (!pool) {
-              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+              return interaction.reply({
+                content: 'Database pool not found.',
+                flags: MessageFlags.Ephemeral,
+              });
             }
 
             await pool.query(APPLY_TABLE_SQL);
@@ -596,15 +679,21 @@ export default {
               [appId, guildId, interaction.user.id, JSON.stringify(pending.answers), Date.now()]
             );
 
-            const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
-            const submitChannel = guild?.channels?.cache?.find((c) => c.name === APPLY_SUBMISSIONS_CHANNEL_NAME);
+            const guild =
+              client.guilds.cache.get(guildId) ||
+              (await client.guilds.fetch(guildId).catch(() => null));
+            const submitChannel = guild?.channels?.cache?.find(
+              (c) => c.name === APPLY_SUBMISSIONS_CHANNEL_NAME
+            );
 
             if (submitChannel) {
               const member = await guild.members.fetch(interaction.user.id).catch(() => null);
               const recruiterRole = guild.roles.cache.find(
                 (r) => r.name.trim() === APPLY_RECRUITER_ROLE_NAME.trim()
               );
-              const recruiterPing = recruiterRole ? `<@&${recruiterRole.id}>` : APPLY_RECRUITER_ROLE_NAME;
+              const recruiterPing = recruiterRole
+                ? `<@&${recruiterRole.id}>`
+                : APPLY_RECRUITER_ROLE_NAME;
 
               const fields = APPLY_QUESTIONS.map((q, idx) => ({
                 name: `Q${idx + 1}. ${q}`,
@@ -648,7 +737,7 @@ export default {
               .setTitle('APPLICATION SUBMITTED!')
               .setDescription(
                 'Your application has been sent to **VICTIM** recruiters for review.\n' +
-                'You will receive a DM here once a decision been made!'
+                  'You will receive a DM here once a decision has been made!'
               );
 
             await interaction.update({
@@ -658,7 +747,10 @@ export default {
             return;
           }
 
-          if (interaction.customId.startsWith('apply_accept:') || interaction.customId.startsWith('apply_decline:')) {
+          if (
+            interaction.customId.startsWith('apply_accept:') ||
+            interaction.customId.startsWith('apply_decline:')
+          ) {
             const isAccept = interaction.customId.startsWith('apply_accept:');
             const appId = interaction.customId.split(':')[1];
 
@@ -672,9 +764,12 @@ export default {
               });
             }
 
-            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            const pool = getDbPool(interaction, client);
             if (!pool) {
-              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+              return interaction.reply({
+                content: 'Database pool not found.',
+                flags: MessageFlags.Ephemeral,
+              });
             }
 
             await pool.query(APPLY_TABLE_SQL);
@@ -684,7 +779,10 @@ export default {
             );
             const row = res.rows?.[0];
             if (!row) {
-              return interaction.reply({ content: 'Application record not found.', flags: MessageFlags.Ephemeral });
+              return interaction.reply({
+                content: 'Application record not found.',
+                flags: MessageFlags.Ephemeral,
+              });
             }
             if (row.status !== 'pending') {
               return interaction.reply({
@@ -701,23 +799,32 @@ export default {
               [isAccept ? 'accepted' : 'declined', interaction.user.id, now, appId]
             );
 
-            const targetMember = await interaction.guild.members.fetch(row.user_id).catch(() => null);
+            const targetMember = await interaction.guild.members
+              .fetch(row.user_id)
+              .catch(() => null);
             const applicantUser = await client.users.fetch(row.user_id).catch(() => null);
-            const applicantName = applicantUser?.username || targetMember?.user?.username || 'Member';
-            const teamRole = interaction.guild.roles.cache.find((r) => r.name === APPLY_TEAM_ROLE_NAME);
+            const applicantName =
+              applicantUser?.username || targetMember?.user?.username || 'Member';
+            const teamRole = interaction.guild.roles.cache.find(
+              (r) => r.name === APPLY_TEAM_ROLE_NAME
+            );
             const roleMention = teamRole ? `<@&${teamRole.id}>` : APPLY_TEAM_ROLE_NAME;
 
             let newNick = `${APPLY_NICK_PREFIX}${applicantName}`;
             if (isAccept && targetMember) {
               if (teamRole) {
-                await targetMember.roles.add(teamRole, `Accepted into VICTIM by ${interaction.user.tag}`).catch(() => {});
+                await targetMember.roles
+                  .add(teamRole, `Accepted into VICTIM by ${interaction.user.tag}`)
+                  .catch(() => {});
               }
 
               const baseName = (targetMember.displayName || applicantName)
                 .replace(/^(VM|V8)\s*\|\s*/i, '')
                 .trim();
               newNick = `${APPLY_NICK_PREFIX}${baseName}`.slice(0, 32);
-              await targetMember.setNickname(newNick, `VICTIM recruitment accepted by ${interaction.user.tag}`).catch(() => {});
+              await targetMember
+                .setNickname(newNick, `VICTIM recruitment accepted by ${interaction.user.tag}`)
+                .catch(() => {});
             }
 
             const origEmbed = interaction.message.embeds?.[0];
@@ -746,17 +853,21 @@ export default {
                     .setTitle('WELCOME TO VICTIM — APPLICATION ACCEPTED!')
                     .setDescription(
                       `Congratulations **${applicantName}**, your application to join **VICTIM** has been **Accepted**.\n\n` +
-                      `Your server nickname has been updated to **${newNick}** and you have been given the **${APPLY_TEAM_ROLE_NAME}** role.\n\n` +
-                      `**VICTIM Instructions**\n` +
-                      `• Join VC on time whenever war or scrim announcements are posted.\n` +
-                      `• Always follow the War IGL callouts during matches.\n` +
-                      `• Maintain discipline and respect all members & management.\n\n` +
-                      `**Unlocked Bot Commands**\n` +
-                      `You now have access to the following VICTIM commands:\n` +
-                      `• \`/inactive\` — Submit a Leave of Absence (LOA) request when you can't play.\n` +
-                      `• \`/points_lb\` — Check the weekly points & promotion leaderboard.`
+                        `Your server nickname has been updated to **${newNick}** and you have been given the **${APPLY_TEAM_ROLE_NAME}** role.\n\n` +
+                        `**VICTIM Instructions**\n` +
+                        `• Join VC on time whenever war or scrim announcements are posted.\n` +
+                        `• Always follow the War IGL callouts during matches.\n` +
+                        `• Maintain discipline and respect all members & management.\n\n` +
+                        `**Unlocked Bot Commands**\n` +
+                        `You now have access to the following VICTIM commands:\n` +
+                        `• \`/inactive\` — Submit a Leave of Absence (LOA) request when you can't play.\n` +
+                        `• \`/points_lb\` — Check the weekly points & promotion leaderboard.`
                     )
-                    .addFields({ name: 'Accepted By', value: interaction.user.username, inline: false });
+                    .addFields({
+                      name: 'Accepted By',
+                      value: interaction.user.username,
+                      inline: false,
+                    });
 
                   await applicantUser.send({ embeds: [dmEmbed] });
                 } else {
@@ -765,9 +876,13 @@ export default {
                     .setTitle('VICTIM — APPLICATION DECLINED')
                     .setDescription(
                       `Hello **${applicantName}**, your application to join **VICTIM** has been **Declined** by management.\n\n` +
-                      `You can apply again later or create a ticket if you need more details.`
+                        `You can apply again later or create a ticket if you need more details.`
                     )
-                    .addFields({ name: 'Reviewed By', value: interaction.user.username, inline: false });
+                    .addFields({
+                      name: 'Reviewed By',
+                      value: interaction.user.username,
+                      inline: false,
+                    });
 
                   await applicantUser.send({ embeds: [rejectEmbed] });
                 }
@@ -779,15 +894,18 @@ export default {
                 (c) => c.name === APPLY_RESULTS_CHANNEL_NAME
               );
               if (resultsChannel) {
-                const avatarUrl = applicantUser?.displayAvatarURL() || targetMember?.user?.displayAvatarURL();
+                const avatarUrl =
+                  applicantUser?.displayAvatarURL() || targetMember?.user?.displayAvatarURL();
                 const resultEmbed = new EmbedBuilder()
                   .setColor(0x2ecc71)
                   .setTitle('NEW MEMBER\nRECRUITED — VICTIM')
-                  .setDescription(
-                    `**${newNick}** has been officially recruited into **VICTIM**!`
-                  )
+                  .setDescription(`**${newNick}** has been officially recruited into **VICTIM**!`)
                   .addFields(
-                    { name: 'Recruited Member', value: `${targetMember || applicantUser || newNick}`, inline: false },
+                    {
+                      name: 'Recruited Member',
+                      value: `${targetMember || applicantUser || newNick}`,
+                      inline: false,
+                    },
                     { name: 'Recruited By', value: `${interaction.user}`, inline: false },
                     { name: 'Role Assigned', value: roleMention, inline: false }
                   );
@@ -806,11 +924,16 @@ export default {
             return;
           }
 
-          if (interaction.customId.startsWith('inactive_accept:') || interaction.customId.startsWith('inactive_decline:')) {
+          if (
+            interaction.customId.startsWith('inactive_accept:') ||
+            interaction.customId.startsWith('inactive_decline:')
+          ) {
             const isAccept = interaction.customId.startsWith('inactive_accept:');
             const requestId = interaction.customId.split(':')[1];
 
-            const hasStaffRole = interaction.member?.roles?.cache?.some((r) => LOA_STAFF_ROLES.includes(r.name));
+            const hasStaffRole = interaction.member?.roles?.cache?.some((r) =>
+              LOA_STAFF_ROLES.includes(r.name)
+            );
             if (!hasStaffRole) {
               return interaction.reply({
                 content: `Only **${LOA_STAFF_ROLES.join(', ')}** can review LOA requests.`,
@@ -818,9 +941,12 @@ export default {
               });
             }
 
-            const pool = client?.db?.db?.pool || client?.db?.pool || interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
+            const pool = getDbPool(interaction, client);
             if (!pool) {
-              return interaction.reply({ content: 'Database pool not found.', flags: MessageFlags.Ephemeral });
+              return interaction.reply({
+                content: 'Database pool not found.',
+                flags: MessageFlags.Ephemeral,
+              });
             }
 
             await pool.query(LOA_TABLE_SQL);
@@ -831,7 +957,10 @@ export default {
             );
             const row = res.rows?.[0];
             if (!row) {
-              return interaction.reply({ content: 'LOA request record not found.', flags: MessageFlags.Ephemeral });
+              return interaction.reply({
+                content: 'LOA request record not found.',
+                flags: MessageFlags.Ephemeral,
+              });
             }
             if (row.status !== 'pending') {
               return interaction.reply({
@@ -852,16 +981,23 @@ export default {
             );
 
             let roleNote = '';
-            const targetMember = await interaction.guild.members.fetch(row.user_id).catch(() => null);
+            const targetMember = await interaction.guild.members
+              .fetch(row.user_id)
+              .catch(() => null);
             const applicantUser = await client.users.fetch(row.user_id).catch(() => null);
-            const applicantName = applicantUser?.username || targetMember?.user?.username || 'Member';
+            const applicantName =
+              applicantUser?.username || targetMember?.user?.username || 'Member';
 
             if (isAccept && targetMember) {
-              const leaveRole = interaction.guild.roles.cache.find((r) => r.name === LOA_LEAVE_ROLE_NAME);
+              const leaveRole = interaction.guild.roles.cache.find(
+                (r) => r.name === LOA_LEAVE_ROLE_NAME
+              );
               if (leaveRole) {
-                await targetMember.roles.add(leaveRole, `Approved LOA by ${interaction.user.tag}`).catch(() => {
-                  roleNote = ` • Could not assign **${LOA_LEAVE_ROLE_NAME}** role`;
-                });
+                await targetMember.roles
+                  .add(leaveRole, `Approved LOA by ${interaction.user.tag}`)
+                  .catch(() => {
+                    roleNote = ` • Could not assign **${LOA_LEAVE_ROLE_NAME}** role`;
+                  });
               } else {
                 roleNote = ` • Role **${LOA_LEAVE_ROLE_NAME}** not found`;
               }
@@ -893,7 +1029,7 @@ export default {
                     .setTitle('VICTIM — INACTIVE REQUEST APPROVED')
                     .setDescription(
                       `Hello **${applicantName}**, your Leave of Absence (LOA) request has been **Approved** by management.\n\n` +
-                      `You have been assigned the **${LOA_LEAVE_ROLE_NAME}** role for the duration of your leave. Take care and let us know once you are back!`
+                        `You have been assigned the **${LOA_LEAVE_ROLE_NAME}** role for the duration of your leave. Take care and let us know once you are back!`
                     )
                     .addFields(
                       { name: 'Duration', value: String(row.duration_text || 'N/A'), inline: false },
@@ -907,10 +1043,14 @@ export default {
                     .setTitle('VICTIM — INACTIVE REQUEST DECLINED')
                     .setDescription(
                       `Hello **${applicantName}**, your Leave of Absence (LOA) request has been **Declined** by management.\n\n` +
-                      `If you have an urgent situation or need further clarification, please create a ticket in the server.`
+                        `If you have an urgent situation or need further clarification, please create a ticket in the server.`
                     )
                     .addFields(
-                      { name: 'Requested Duration', value: String(row.duration_text || 'N/A'), inline: false },
+                      {
+                        name: 'Requested Duration',
+                        value: String(row.duration_text || 'N/A'),
+                        inline: false,
+                      },
                       { name: 'Reviewed By', value: interaction.user.username, inline: false },
                       { name: 'Reason', value: String(row.reason || 'N/A'), inline: false }
                     );
@@ -932,11 +1072,18 @@ export default {
               try {
                 await button.execute(interaction, client, [listId]);
               } catch (error) {
-                await handleInteractionError(interaction, error, withTraceContext({
-                  type: 'button',
-                  customId: interaction.customId,
-                  handler: 'todo'
-                }, interactionTraceContext));
+                await handleInteractionError(
+                  interaction,
+                  error,
+                  withTraceContext(
+                    {
+                      type: 'button',
+                      customId: interaction.customId,
+                      handler: 'todo',
+                    },
+                    interactionTraceContext
+                  )
+                );
               }
             } else {
               throw createError(
@@ -968,61 +1115,53 @@ export default {
           try {
             await button.execute(interaction, client, args);
           } catch (error) {
-            await handleInteractionError(interaction, error, withTraceContext({
-              type: 'button',
-              customId: interaction.customId,
-              handler: 'general'
-            }, interactionTraceContext));
-          }
-        } else if (interaction.isStringSelectMenu()) {
-          const [customId, ...args] = interaction.customId.split(':');
-          const selectMenu = client.selectMenus.get(customId);
-
-          if (!selectMenu) {
-            if (!interaction.customId.includes(':') || isCollectorManagedComponent(customId)) {
-              return;
-            }
-
-            throw createError(
-              `No select menu handler found for ${customId}`,
-              ErrorTypes.CONFIGURATION,
-              'This select menu is not available.',
-              withTraceContext({ customId }, interactionTraceContext)
+            await handleInteractionError(
+              interaction,
+              error,
+              withTraceContext(
+                {
+                  type: 'button',
+                  customId: interaction.customId,
+                  handler: 'general',
+                },
+                interactionTraceContext
+              )
             );
           }
-
-          try {
-            await selectMenu.execute(interaction, client, args);
-          } catch (error) {
-            await handleInteractionError(interaction, error, withTraceContext({
-              type: 'select_menu',
-              customId: interaction.customId
-            }, interactionTraceContext));
-          }
+        } else if (interaction.isStringSelectMenu()) {
+          const [, ...args] = interaction.customId.split(':');
+          await handleSelectMenuWithArgs(interaction, client, args, interactionTraceContext);
         } else if (interaction.isModalSubmit()) {
           if (interaction.customId.startsWith('app_modal_')) {
             try {
               await handleApplicationModal(interaction);
             } catch (error) {
-              await handleInteractionError(interaction, error, withTraceContext({
-                type: 'modal',
-                customId: interaction.customId,
-                handler: 'application'
-              }, interactionTraceContext));
+              await handleInteractionError(
+                interaction,
+                error,
+                withTraceContext(
+                  {
+                    type: 'modal',
+                    customId: interaction.customId,
+                    handler: 'application',
+                  },
+                  interactionTraceContext
+                )
+              );
             }
             return;
           }
 
           if (
-            interaction.customId.startsWith('app_review_')
-            || interaction.customId.startsWith('jtc_')
-            || interaction.customId.startsWith('config_wizard_modal:')
-            || interaction.customId.startsWith('log_dash_channel_modal:')
-            || interaction.customId.startsWith('log_dash_filter_modal:')
+            interaction.customId.startsWith('app_review_') ||
+            interaction.customId.startsWith('jtc_') ||
+            interaction.customId.startsWith('config_wizard_modal:') ||
+            interaction.customId.startsWith('log_dash_channel_modal:') ||
+            interaction.customId.startsWith('log_dash_filter_modal:')
           ) {
             logger.debug(`Skipping modal handler lookup for inline-awaited modal: ${interaction.customId}`, {
               event: 'interaction.modal.inline_skipped',
-              traceId: interactionTraceContext.traceId
+              traceId: interactionTraceContext.traceId,
             });
             return;
           }
@@ -1032,7 +1171,6 @@ export default {
 
           if (!modal) {
             if (!interaction.customId.includes(':')) {
-
               return;
             }
 
@@ -1047,11 +1185,18 @@ export default {
           try {
             await modal.execute(interaction, client, args);
           } catch (error) {
-            await handleInteractionError(interaction, error, withTraceContext({
-              type: 'modal',
-              customId: interaction.customId,
-              handler: 'general'
-            }, interactionTraceContext));
+            await handleInteractionError(
+              interaction,
+              error,
+              withTraceContext(
+                {
+                  type: 'modal',
+                  customId: interaction.customId,
+                  handler: 'general',
+                },
+                interactionTraceContext
+              )
+            );
           }
         }
       } catch (error) {
@@ -1062,25 +1207,32 @@ export default {
           traceId: interactionTraceContext.traceId,
           interactionId: interaction.id,
           guildId: interaction.guildId,
-          userId: interaction.user?.id
+          userId: interaction.user?.id,
         });
 
         try {
-          await handleInteractionError(interaction, error, withTraceContext({
-            type: 'interaction',
-            commandName: interaction.commandName,
-            customId: interaction.customId,
-            source: 'interactionCreate.unhandled'
-          }, interactionTraceContext));
+          await handleInteractionError(
+            interaction,
+            error,
+            withTraceContext(
+              {
+                type: 'interaction',
+                commandName: interaction.commandName,
+                customId: interaction.customId,
+                source: 'interactionCreate.unhandled',
+              },
+              interactionTraceContext
+            )
+          );
         } catch (replyError) {
           logger.error('Failed to send fallback error response:', {
             event: 'interaction.error_response_failed',
             errorCode: ErrorCodes.INTERACTION_RESPONSE_FAILED,
             error: replyError,
-            traceId: interactionTraceContext.traceId
+            traceId: interactionTraceContext.traceId,
           });
         }
       }
     });
-  }
+  },
 };
