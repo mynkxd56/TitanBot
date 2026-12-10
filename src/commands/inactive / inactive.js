@@ -58,6 +58,13 @@ function getNoticeChannel(guild) {
   );
 }
 
+function getFallbackInactiveMap(client) {
+  if (!client.__fallbackInactiveRequests) {
+    client.__fallbackInactiveRequests = new Map();
+  }
+  return client.__fallbackInactiveRequests;
+}
+
 const command = {
   data: new SlashCommandBuilder()
     .setName('inactive')
@@ -96,31 +103,55 @@ const command = {
       return interaction.editReply(`Channel **#${NOTICE_CHANNEL_NAME}** not found.`);
     }
 
-    const pool = interaction.client?.db?.db?.pool || interaction.client?.db?.pool;
-    if (!pool) {
-      return interaction.editReply('Database pool not found.');
-    }
+    const pool = interaction.client?.db?.db?.pool || interaction.client?.db?.pool || null;
+    const fallbackMap = getFallbackInactiveMap(interaction.client);
 
     try {
-      await ensureInactiveTable(pool);
       const requestId = `${interaction.guildId}_${interaction.user.id}_${Date.now()}`;
+      const record = {
+        request_id: requestId,
+        guild_id: interaction.guildId,
+        channel_id: noticeChannel.id,
+        message_id: null,
+        user_id: interaction.user.id,
+        duration_text: duration,
+        duration_ms: durationMs,
+        reason,
+        status: 'pending',
+        created_at: Date.now(),
+        decided_by: null,
+        decided_at: null,
+        expires_at: null,
+        timeout_applied: false,
+      };
 
-      await pool.query(
-        `INSERT INTO victim_inactive_requests (
-          request_id, guild_id, channel_id, message_id, user_id,
-          duration_text, duration_ms, reason, status, created_at
-        ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, 'pending', $8)`,
-        [
-          requestId,
-          interaction.guildId,
-          noticeChannel.id,
-          interaction.user.id,
-          duration,
-          durationMs,
-          reason,
-          Date.now(),
-        ]
-      );
+      let usingDb = false;
+      if (pool) {
+        try {
+          await ensureInactiveTable(pool);
+          await pool.query(
+            `INSERT INTO victim_inactive_requests (
+              request_id, guild_id, channel_id, message_id, user_id,
+              duration_text, duration_ms, reason, status, created_at
+            ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, 'pending', $8)`,
+            [
+              requestId,
+              interaction.guildId,
+              noticeChannel.id,
+              interaction.user.id,
+              duration,
+              durationMs,
+              reason,
+              record.created_at,
+            ]
+          );
+          usingDb = true;
+        } catch {
+          fallbackMap.set(requestId, record);
+        }
+      } else {
+        fallbackMap.set(requestId, record);
+      }
 
       const mentions = STAFF_PING_ROLES
         .map((name) => {
@@ -161,10 +192,17 @@ const command = {
         components: [buttons],
       });
 
-      await pool.query(
-        `UPDATE victim_inactive_requests SET message_id = $1 WHERE request_id = $2`,
-        [msg.id, requestId]
-      );
+      record.message_id = msg.id;
+      fallbackMap.set(requestId, record);
+
+      if (usingDb && pool) {
+        await pool
+          .query(`UPDATE victim_inactive_requests SET message_id = $1 WHERE request_id = $2`, [
+            msg.id,
+            requestId,
+          ])
+          .catch(() => {});
+      }
 
       return interaction.editReply(`Your application is submitted in ${noticeChannel}.`);
     } catch (err) {
