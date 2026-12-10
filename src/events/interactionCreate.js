@@ -94,6 +94,13 @@ function getFallbackAppsMap(client) {
   return client.__fallbackApplications;
 }
 
+function getFallbackInactiveMap(client) {
+  if (!client.__fallbackInactiveRequests) {
+    client.__fallbackInactiveRequests = new Map();
+  }
+  return client.__fallbackInactiveRequests;
+}
+
 function startLoaExpiryWatcher(client) {
   if (!client || client.__loaExpiryWatcherStarted) return;
   client.__loaExpiryWatcherStarted = true;
@@ -1014,21 +1021,48 @@ export default {
               });
             }
 
+            const fallbackInactiveMap = getFallbackInactiveMap(client);
+            let row = fallbackInactiveMap.get(requestId) || null;
             const pool = getDbPool(interaction, client);
-            if (!pool) {
-              return interaction.reply({
-                content: 'Database pool not found.',
-                flags: MessageFlags.Ephemeral,
-              });
+
+            if (!row && pool) {
+              try {
+                await pool.query(LOA_TABLE_SQL);
+                const res = await pool.query(
+                  `SELECT * FROM victim_inactive_requests WHERE request_id = $1`,
+                  [requestId]
+                );
+                row = res.rows?.[0] || null;
+              } catch (dbErr) {
+                logger.warn('LOA DB read fallback:', dbErr?.message || dbErr);
+              }
             }
 
-            await pool.query(LOA_TABLE_SQL);
+            if (!row) {
+              const fields = interaction.message?.embeds?.[0]?.fields || [];
+              const memberField = fields.find((f) => f.name === 'Member');
+              const durationField = fields.find((f) => f.name === 'Duration');
+              const reasonField = fields.find((f) => f.name === 'Reason');
+              const mentionMatch = memberField?.value?.match(/<@!?(\d+)>|`(\d+)`/);
+              const parts = requestId.split('_');
+              const parsedUserId = parts.length >= 3 ? parts[parts.length - 2] : null;
+              const fallbackUserId = mentionMatch?.[1] || mentionMatch?.[2] || parsedUserId;
 
-            const res = await pool.query(
-              `SELECT * FROM victim_inactive_requests WHERE request_id = $1`,
-              [requestId]
-            );
-            const row = res.rows?.[0];
+              if (fallbackUserId) {
+                row = {
+                  request_id: requestId,
+                  guild_id: interaction.guildId,
+                  channel_id: interaction.channelId,
+                  message_id: interaction.message?.id || null,
+                  user_id: fallbackUserId,
+                  duration_text: durationField?.value || 'N/A',
+                  duration_ms: 0,
+                  reason: reasonField?.value || 'N/A',
+                  status: 'pending',
+                };
+              }
+            }
+
             if (!row) {
               return interaction.reply({
                 content: 'LOA request record not found.',
@@ -1046,12 +1080,24 @@ export default {
             const durationMs = Number(row.duration_ms) || 0;
             const expiresAt = isAccept && durationMs > 0 ? now + durationMs : null;
 
-            await pool.query(
-              `UPDATE victim_inactive_requests
-               SET status = $1, decided_by = $2, decided_at = $3, expires_at = $4
-               WHERE request_id = $5`,
-              [isAccept ? 'accepted' : 'declined', interaction.user.id, now, expiresAt, requestId]
-            );
+            row.status = isAccept ? 'accepted' : 'declined';
+            row.decided_by = interaction.user.id;
+            row.decided_at = now;
+            row.expires_at = expiresAt;
+            fallbackInactiveMap.set(requestId, row);
+
+            if (pool) {
+              try {
+                await pool.query(
+                  `UPDATE victim_inactive_requests
+                   SET status = $1, decided_by = $2, decided_at = $3, expires_at = $4
+                   WHERE request_id = $5`,
+                  [row.status, interaction.user.id, now, expiresAt, requestId]
+                );
+              } catch (dbErr) {
+                logger.warn('LOA DB update skipped (fallback active):', dbErr?.message || dbErr);
+              }
+            }
 
             let roleNote = '';
             const targetMember = await interaction.guild.members
