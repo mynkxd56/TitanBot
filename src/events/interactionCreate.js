@@ -87,6 +87,13 @@ function getDbPool(interaction, client) {
   );
 }
 
+function getFallbackAppsMap(client) {
+  if (!client.__fallbackApplications) {
+    client.__fallbackApplications = new Map();
+  }
+  return client.__fallbackApplications;
+}
+
 function startLoaExpiryWatcher(client) {
   if (!client || client.__loaExpiryWatcherStarted) return;
   client.__loaExpiryWatcherStarted = true;
@@ -650,7 +657,28 @@ export default {
           if (interaction.customId.startsWith('victim_apply_submit:')) {
             const guildId = interaction.customId.split(':')[1];
             const key = `${interaction.user.id}:${guildId}`;
-            const pending = client.__pendingSubmissions?.get(key);
+            let pending = client.__pendingSubmissions?.get(key);
+
+            if (!pending) {
+              const embedDesc = interaction.message?.embeds?.[0]?.description || '';
+              const extractedAnswers = APPLY_QUESTIONS.map((q) => {
+                const marker = `**Q${APPLY_QUESTIONS.indexOf(q) + 1}. ${q}**\n`;
+                const idx = embedDesc.indexOf(marker);
+                if (idx === -1) return 'N/A';
+                const after = embedDesc.slice(idx + marker.length);
+                const nextQIdx = after.indexOf('\n\n**Q');
+                const val = (nextQIdx === -1 ? after : after.slice(0, nextQIdx)).trim();
+                return val || 'N/A';
+              });
+
+              if (extractedAnswers.some((v) => v !== 'N/A')) {
+                pending = {
+                  guildId,
+                  userId: interaction.user.id,
+                  answers: extractedAnswers,
+                };
+              }
+            }
 
             if (!pending) {
               return interaction.update({
@@ -660,24 +688,36 @@ export default {
               });
             }
 
-            client.__pendingSubmissions.delete(key);
+            client.__pendingSubmissions?.delete(key);
+
+            const appId = `${guildId}_${interaction.user.id}_${Date.now()}`;
+            const record = {
+              app_id: appId,
+              guild_id: guildId,
+              user_id: interaction.user.id,
+              answers_json: JSON.stringify(pending.answers),
+              status: 'pending',
+              created_at: Date.now(),
+              decided_by: null,
+              decided_at: null,
+            };
 
             const pool = getDbPool(interaction, client);
-            if (!pool) {
-              return interaction.reply({
-                content: 'Database pool not found.',
-                flags: MessageFlags.Ephemeral,
-              });
+            if (pool) {
+              try {
+                await pool.query(APPLY_TABLE_SQL);
+                await pool.query(
+                  `INSERT INTO victim_team_applications (app_id, guild_id, user_id, answers_json, status, created_at)
+                   VALUES ($1, $2, $3, $4, 'pending', $5)`,
+                  [appId, guildId, interaction.user.id, record.answers_json, record.created_at]
+                );
+              } catch (dbErr) {
+                logger.warn('Application DB insert fallback to memory:', dbErr?.message || dbErr);
+                getFallbackAppsMap(client).set(appId, record);
+              }
+            } else {
+              getFallbackAppsMap(client).set(appId, record);
             }
-
-            await pool.query(APPLY_TABLE_SQL);
-            const appId = `${guildId}_${interaction.user.id}_${Date.now()}`;
-
-            await pool.query(
-              `INSERT INTO victim_team_applications (app_id, guild_id, user_id, answers_json, status, created_at)
-               VALUES ($1, $2, $3, $4, 'pending', $5)`,
-              [appId, guildId, interaction.user.id, JSON.stringify(pending.answers), Date.now()]
-            );
 
             const guild =
               client.guilds.cache.get(guildId) ||
@@ -764,20 +804,41 @@ export default {
               });
             }
 
+            const fallbackMap = getFallbackAppsMap(client);
+            let row = fallbackMap.get(appId) || null;
             const pool = getDbPool(interaction, client);
-            if (!pool) {
-              return interaction.reply({
-                content: 'Database pool not found.',
-                flags: MessageFlags.Ephemeral,
-              });
+
+            if (!row && pool) {
+              try {
+                await pool.query(APPLY_TABLE_SQL);
+                const res = await pool.query(
+                  `SELECT * FROM victim_team_applications WHERE app_id = $1`,
+                  [appId]
+                );
+                row = res.rows?.[0] || null;
+              } catch (dbErr) {
+                logger.warn('Application DB read fallback:', dbErr?.message || dbErr);
+              }
             }
 
-            await pool.query(APPLY_TABLE_SQL);
-            const res = await pool.query(
-              `SELECT * FROM victim_team_applications WHERE app_id = $1`,
-              [appId]
-            );
-            const row = res.rows?.[0];
+            if (!row) {
+              const parts = appId.split('_');
+              const parsedUserId = parts.length >= 3 ? parts[parts.length - 2] : null;
+              const applicantField = interaction.message?.embeds?.[0]?.fields?.find(
+                (f) => f.name === 'Applicant'
+              );
+              const mentionMatch = applicantField?.value?.match(/<@!?(\d+)>/);
+              const fallbackUserId = parsedUserId || mentionMatch?.[1];
+              if (fallbackUserId) {
+                row = {
+                  app_id: appId,
+                  guild_id: interaction.guildId,
+                  user_id: fallbackUserId,
+                  status: 'pending',
+                };
+              }
+            }
+
             if (!row) {
               return interaction.reply({
                 content: 'Application record not found.',
@@ -792,12 +853,24 @@ export default {
             }
 
             const now = Date.now();
-            await pool.query(
-              `UPDATE victim_team_applications
-               SET status = $1, decided_by = $2, decided_at = $3
-               WHERE app_id = $4`,
-              [isAccept ? 'accepted' : 'declined', interaction.user.id, now, appId]
-            );
+            const nextStatus = isAccept ? 'accepted' : 'declined';
+            row.status = nextStatus;
+            row.decided_by = interaction.user.id;
+            row.decided_at = now;
+            fallbackMap.set(appId, row);
+
+            if (pool) {
+              try {
+                await pool.query(
+                  `UPDATE victim_team_applications
+                   SET status = $1, decided_by = $2, decided_at = $3
+                   WHERE app_id = $4`,
+                  [nextStatus, interaction.user.id, now, appId]
+                );
+              } catch (dbErr) {
+                logger.warn('Application DB update skipped (fallback active):', dbErr?.message || dbErr);
+              }
+            }
 
             const targetMember = await interaction.guild.members
               .fetch(row.user_id)
