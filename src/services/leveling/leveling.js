@@ -12,6 +12,32 @@ const XP_MULTIPLIER = 1.5;
 const MAX_LEVEL = 1000;
 const MIN_LEVEL = 0;
 
+function getFallbackLevelingConfigs(client) {
+  if (!client) return null;
+  if (!client.__fallbackLevelingConfigs) {
+    client.__fallbackLevelingConfigs = new Map();
+  }
+  return client.__fallbackLevelingConfigs;
+}
+
+function getDefaultLevelingConfig() {
+  return {
+    configured: false,
+    enabled: true,
+    xpPerMessage: { min: 15, max: 25 },
+    xpRange: { min: 15, max: 25 },
+    xpCooldown: 20,
+    levelUpMessage: '{user} has leveled up to level {level}!',
+    levelUpChannel: null,
+    ignoredChannels: [],
+    ignoredRoles: [],
+    blacklistedUsers: [],
+    roleRewards: {},
+    announceLevelUp: true,
+    xpMultiplier: 1,
+  };
+}
+
 export function getXpForLevel(level) {
   if (!Number.isInteger(level) || level < 0 || level > MAX_LEVEL) {
     throw new TitanBotError(
@@ -34,17 +60,17 @@ export function getLevelFromXp(xp) {
 
   let level = 0;
   let xpNeeded = 0;
-  
+
   while (xp >= getXpForLevel(level) && level < MAX_LEVEL) {
     xpNeeded = getXpForLevel(level);
     xp -= xpNeeded;
     level++;
   }
-  
+
   return {
     level: Math.min(level, MAX_LEVEL),
     currentXp: xp,
-    xpNeeded: getXpForLevel(Math.min(level, MAX_LEVEL))
+    xpNeeded: getXpForLevel(Math.min(level, MAX_LEVEL)),
   };
 }
 
@@ -58,7 +84,6 @@ export function calculateTotalXp(level, currentXp = 0) {
 
 export async function getLeaderboard(client, guildId, limit = 10) {
   try {
-    
     if (!guildId || typeof guildId !== 'string') {
       throw new TitanBotError(
         'Invalid guild ID',
@@ -76,36 +101,35 @@ export async function getLeaderboard(client, guildId, limit = 10) {
       logger.warn(`Guild ${guildId} not found in cache`);
       return [];
     }
-    
-    const members = await guild.members.fetch().catch(error => {
+
+    const members = await guild.members.fetch().catch((error) => {
       logger.error(`Failed to fetch members for guild ${guildId}:`, error);
       return new Map();
     });
 
     const leaderboard = [];
-    
+
     for (const [userId, member] of members) {
       if (member.user.bot) continue;
-      
+
       const data = await getUserLevelData(client, guildId, userId);
       if (data && (data.totalXp > 0 || data.level > 0)) {
         leaderboard.push({
           userId,
           username: member.user.username,
           discriminator: member.user.discriminator,
-          ...data
+          ...data,
         });
       }
     }
-    
+
     leaderboard.sort((a, b) => b.totalXp - a.totalXp);
-    
+
     leaderboard.forEach((entry, index) => {
       entry.rank = index + 1;
     });
-    
+
     return leaderboard.slice(0, limit);
-    
   } catch (error) {
     logger.error('Error getting leaderboard:', error);
     if (error instanceof TitanBotError) throw error;
@@ -122,62 +146,71 @@ export function createLeaderboardEmbed(leaderboard, guild) {
     .setTitle(`🏆 ${guild.name} Leaderboard`)
     .setColor('#2ecc71')
     .setTimestamp();
-    
+
   if (!leaderboard || leaderboard.length === 0) {
     embed.setDescription('No users on the leaderboard yet!');
     return embed;
   }
-  
+
   const top3 = leaderboard.slice(0, 3);
   const rest = leaderboard.slice(3);
-  
-  const top3Text = top3.map((user, index) => {
-    const medal = ['🥇', '🥈', '🥉'][index];
-    return `${medal} **#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
-  }).join('\n');
-  
-  const restText = rest.map(user => {
-    return `**#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
-  }).join('\n');
-  
+
+  const top3Text = top3
+    .map((user, index) => {
+      const medal = ['🥇', '🥈', '🥉'][index];
+      return `${medal} **#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
+    })
+    .join('\n');
+
+  const restText = rest
+    .map((user) => {
+      return `**#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
+    })
+    .join('\n');
+
   embed.setDescription(
     `**Top Members**\n${top3Text}${restText ? '\n\n' + restText : ''}`
   );
-  
+
   return embed;
 }
 
 export async function getLevelingConfig(client, guildId) {
+  const fallbackMap = getFallbackLevelingConfigs(client);
+  const cachedFallback = fallbackMap?.get(guildId) || null;
+  const defaults = getDefaultLevelingConfig();
+
   try {
     const guildConfig = await getGuildConfig(client, guildId);
-    return guildConfig.leveling || {
-      enabled: true,
-      xpPerMessage: { min: 15, max: 25 },
-      xpCooldown: 20,
-      levelUpMessage: '{user} has leveled up to level {level}!',
-      levelUpChannel: null,
-      ignoredChannels: [],
-      ignoredRoles: [],
-      blacklistedUsers: [],
-      roleRewards: {},
-      announceLevelUp: true,
-      xpMultiplier: 1
+    const dbConfig = guildConfig?.leveling || null;
+
+    if (!dbConfig && !cachedFallback) {
+      return defaults;
+    }
+
+    const merged = {
+      ...defaults,
+      ...(dbConfig || {}),
+      ...(cachedFallback || {}),
     };
+
+    if (typeof merged.configured !== 'boolean') {
+      merged.configured = Boolean(
+        dbConfig?.configured || cachedFallback?.configured || dbConfig?.levelUpChannel || cachedFallback?.levelUpChannel
+      );
+    }
+
+    return merged;
   } catch (error) {
     logger.error(`Error getting leveling config for guild ${guildId}:`, error);
-    return {
-      enabled: true,
-      xpPerMessage: { min: 15, max: 25 },
-      xpCooldown: 20,
-      levelUpMessage: '{user} has leveled up to level {level}!',
-      levelUpChannel: null,
-      ignoredChannels: [],
-      ignoredRoles: [],
-      blacklistedUsers: [],
-      roleRewards: {},
-      announceLevelUp: true,
-      xpMultiplier: 1
-    };
+    if (cachedFallback) {
+      return {
+        ...defaults,
+        ...cachedFallback,
+        configured: Boolean(cachedFallback.configured ?? true),
+      };
+    }
+    return defaults;
   }
 }
 
@@ -192,23 +225,23 @@ export async function getUserLevelData(client, guildId, userId) {
 
     const key = getUserLevelKey(guildId, userId);
     const data = await client.db.get(key);
-    
+
     if (!data) {
       return {
         xp: 0,
         level: 0,
         totalXp: 0,
         lastMessage: 0,
-        rank: 0
+        rank: 0,
       };
     }
-    
+
     return {
       xp: Math.max(0, data.xp || 0),
       level: Math.max(0, Math.min(data.level || 0, MAX_LEVEL)),
       totalXp: Math.max(0, data.totalXp || 0),
       lastMessage: data.lastMessage || 0,
-      rank: data.rank || 0
+      rank: data.rank || 0,
     };
   } catch (error) {
     logger.error(`Error getting user level data for ${userId}:`, error);
@@ -242,7 +275,7 @@ export async function saveUserLevelData(client, guildId, userId, data) {
       level: Math.max(0, Math.min(Number(data.level) || 0, MAX_LEVEL)),
       totalXp: Math.max(0, Number(data.totalXp) || 0),
       lastMessage: Number(data.lastMessage) || 0,
-      rank: Number(data.rank) || 0
+      rank: Number(data.rank) || 0,
     };
 
     const key = getUserLevelKey(guildId, userId);
@@ -267,8 +300,6 @@ export async function saveLevelingConfig(client, guildId, config) {
       );
     }
 
-    const guildConfig = await getGuildConfig(client, guildId);
-
     if (config.xpCooldown && (config.xpCooldown < 0 || config.xpCooldown > 3600)) {
       throw new TitanBotError(
         'XP cooldown must be between 0 and 3600 seconds',
@@ -277,7 +308,10 @@ export async function saveLevelingConfig(client, guildId, config) {
       );
     }
 
-    if (config.xpRange && (config.xpRange.min < 1 || config.xpRange.max < 1 || config.xpRange.min > config.xpRange.max)) {
+    if (
+      config.xpRange &&
+      (config.xpRange.min < 1 || config.xpRange.max < 1 || config.xpRange.min > config.xpRange.max)
+    ) {
       throw new TitanBotError(
         'Invalid XP range configuration',
         ErrorTypes.VALIDATION,
@@ -285,9 +319,22 @@ export async function saveLevelingConfig(client, guildId, config) {
       );
     }
 
-    guildConfig.leveling = config;
-    await setGuildConfig(client, guildId, guildConfig);
-    
+    const normalizedConfig = {
+      ...config,
+      configured: config.configured ?? true,
+    };
+
+    const fallbackMap = getFallbackLevelingConfigs(client);
+    fallbackMap?.set(guildId, { ...normalizedConfig });
+
+    try {
+      const guildConfig = await getGuildConfig(client, guildId);
+      guildConfig.leveling = normalizedConfig;
+      await setGuildConfig(client, guildId, guildConfig);
+    } catch (dbErr) {
+      logger.warn(`Leveling config saved in memory fallback for guild ${guildId}:`, dbErr?.message || dbErr);
+    }
+
     logger.info(`Leveling config updated for guild ${guildId}`);
   } catch (error) {
     logger.error(`Error saving leveling config for guild ${guildId}:`, error);
@@ -338,7 +385,7 @@ export async function addLevels(client, guildId, userId, levels) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
+
     logger.info(`Added ${levels} levels to user ${userId} in guild ${guildId}`);
     return userData;
   } catch (error) {
@@ -382,7 +429,7 @@ export async function removeLevels(client, guildId, userId, levels) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
+
     logger.info(`Removed ${levels} levels from user ${userId} in guild ${guildId}`);
     return userData;
   } catch (error) {
@@ -416,7 +463,7 @@ export async function setUserLevel(client, guildId, userId, level) {
     }
 
     const userData = await getUserLevelData(client, guildId, userId);
-    
+
     const newXp = 0;
     const newTotalXp = calculateTotalXp(level, newXp);
 
@@ -425,7 +472,7 @@ export async function setUserLevel(client, guildId, userId, level) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
+
     logger.info(`Set level for user ${userId} to ${level} in guild ${guildId}`);
     return userData;
   } catch (error) {
@@ -450,7 +497,7 @@ export async function deleteUserLevelData(client, guildId, userId) {
 
     const key = getUserLevelKey(guildId, userId);
     await client.db.delete(key);
-    
+
     logger.debug(`Deleted level data for user ${userId} in guild ${guildId}`);
   } catch (error) {
     logger.error(`Error deleting level data for user ${userId}:`, error);
